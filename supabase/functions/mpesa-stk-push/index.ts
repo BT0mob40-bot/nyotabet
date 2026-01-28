@@ -120,6 +120,7 @@ Deno.serve(async (req) => {
     }
 
     const tokenData = await tokenResponse.json();
+    console.log('OAuth token data:', JSON.stringify(tokenData));
     const accessToken = tokenData.access_token;
     console.log('OAuth token obtained successfully');
 
@@ -133,7 +134,19 @@ Deno.serve(async (req) => {
       formattedPhone = '254' + formattedPhone;
     }
 
-    const callbackUrl = `${Deno.env.get('SUPABASE_URL')}/functions/v1/mpesa-callback`;
+    // Resolve a public callback URL for the function. Prefer an explicit `SUPABASE_FUNCTIONS_URL`,
+    // otherwise try to derive the functions subdomain from `SUPABASE_URL`, and fall back to
+    // the proxied `/functions/v1` path.
+    const functionsUrl = Deno.env.get('SUPABASE_FUNCTIONS_URL')
+      || (Deno.env.get('SUPABASE_URL')?.includes('supabase.co')
+        ? Deno.env.get('SUPABASE_URL')!.replace('.supabase.co', '.functions.supabase.co')
+        : undefined);
+
+    const callbackUrl = functionsUrl
+      ? `${functionsUrl}/mpesa-callback`
+      : `${Deno.env.get('SUPABASE_URL')}/functions/v1/mpesa-callback`;
+
+    console.log('Using callback URL:', callbackUrl);
 
     const stkPushPayload = {
       BusinessShortCode: settings.paybill_number,
@@ -159,6 +172,29 @@ Deno.serve(async (req) => {
       },
       body: JSON.stringify(stkPushPayload),
     });
+
+    if (!stkResponse.ok) {
+      const text = await stkResponse.text();
+      console.error('STK Push HTTP error:', stkResponse.status, text);
+      // Update transaction as failed
+      await serviceClient
+        .from('transactions')
+        .update({
+          status: 'failed',
+          description: `STK Push HTTP error: ${stkResponse.status}`,
+        })
+        .eq('id', transactionId);
+
+      return new Response(JSON.stringify({
+        success: false,
+        error: 'STK Push HTTP error',
+        status: stkResponse.status,
+        details: text,
+      }), {
+        status: 502,
+        headers: { ...corsHeaders, 'Content-Type': 'application/json' }
+      });
+    }
 
     const stkResult = await stkResponse.json();
     console.log('STK Push response:', JSON.stringify(stkResult));
